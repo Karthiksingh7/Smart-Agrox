@@ -309,9 +309,9 @@ const Farm = () => {
       return;
     }
 
-    // Check online status
-    if (!isOnline) {
-    toast({
+    // Check online status (only needed for authenticated uploads)
+    if (!isOnline && auth?.currentUser && !selectedFarm.id.startsWith('demo-farm-')) {
+      toast({
         title: "Network Error",
         description: "You appear to be offline. Please check your connection.",
         variant: "destructive"
@@ -341,16 +341,89 @@ const Farm = () => {
       });
       
       setUploadingImage(true);
-      setUploadProgress(1); // Start with 1% to show something is happening
+      setUploadProgress(1);
       
-      // Compress the image before uploading
-      const compressedDataUrl = await compressImage(selectedFile);
+      const isDemoFarm = selectedFarm.id.startsWith('demo-farm-') || !auth?.currentUser;
       
-      // Use the compressed data URL directly
-      await updateFarmWithNewImage(compressedDataUrl);
-      
-      setUploadProgress(100);
-      console.log("Image upload completed successfully");
+      if (isDemoFarm) {
+        // Demo mode: compress and store as base64 in local state only
+        console.log("Demo mode: compressing image for local storage");
+        setUploadProgress(30);
+        const compressedDataUrl = await compressImage(selectedFile, 600, 0.6);
+        setUploadProgress(70);
+        
+        // Update local state only (no Firestore call)
+        const updatedImageUrls = [...(selectedFarm.imageUrls || []), compressedDataUrl];
+        const updatedFarm = { ...selectedFarm, imageUrls: updatedImageUrls };
+        setSelectedFarm(updatedFarm);
+        setFarms(farms.map(farm => farm.id === selectedFarm.id ? updatedFarm : farm));
+        
+        setUploadProgress(100);
+        console.log("Demo image saved to local state");
+        
+        toast({
+          title: "Upload Complete",
+          description: "Image saved locally. Sign in to save permanently.",
+        });
+        
+        // Reset state
+        setShowFarmImageDialog(false);
+        setSelectedFile(null);
+        setImagePreview(null);
+        setUploadProgress(0);
+        setUploadError(null);
+        setUploadingImage(false);
+      } else {
+        // Authenticated mode: upload to Firebase Storage
+        console.log("Authenticated mode: uploading to Firebase Storage");
+        const userId = auth.currentUser!.uid;
+        const fileName = `${Date.now()}_${selectedFile.name}`;
+        const storageRef = ref(storage, `farms/${userId}/${selectedFarm.id}/${fileName}`);
+        
+        const uploadTask = uploadBytesResumable(storageRef, selectedFile);
+        
+        uploadTask.on(
+          'state_changed',
+          (snapshot) => {
+            const progress = Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100);
+            console.log(`Upload progress: ${progress}%`);
+            setUploadProgress(progress);
+          },
+          (error) => {
+            console.error("Firebase Storage upload error:", error);
+            
+            // Fallback: try compressed base64 approach
+            console.log("Falling back to compressed base64 approach...");
+            compressImage(selectedFile, 600, 0.6).then(compressedDataUrl => {
+              updateFarmWithNewImage(compressedDataUrl);
+            }).catch(fallbackError => {
+              console.error("Fallback also failed:", fallbackError);
+              setUploadError(`Upload failed: ${error.message}. Please try again.`);
+              toast({
+                title: "Upload Failed",
+                description: "Could not upload image. Please try again.",
+                variant: "destructive"
+              });
+              setUploadingImage(false);
+              setUploadProgress(0);
+            });
+          },
+          async () => {
+            // Upload completed - get download URL
+            try {
+              const downloadUrl = await getDownloadURL(uploadTask.snapshot.ref);
+              console.log("Firebase Storage upload complete, URL:", downloadUrl);
+              await updateFarmWithNewImage(downloadUrl);
+              setUploadProgress(100);
+            } catch (urlError) {
+              console.error("Error getting download URL:", urlError);
+              // Fallback to compressed base64
+              const compressedDataUrl = await compressImage(selectedFile, 600, 0.6);
+              await updateFarmWithNewImage(compressedDataUrl);
+            }
+          }
+        );
+      }
     } catch (error) {
       console.error("Error initializing upload:", error);
       setUploadError("Failed to start upload process. Please try again.");
@@ -364,7 +437,7 @@ const Farm = () => {
     }
   };
 
-  // Update farm with new image URL (common code for both upload methods)
+  // Update farm with new image URL (for authenticated users with Firestore)
   const updateFarmWithNewImage = async (imageUrl: string) => {
     if (!selectedFarm || !selectedFarm.id) return;
     
@@ -374,12 +447,16 @@ const Farm = () => {
       console.log("Updating farm with new image URL");
       console.log("Current imageUrls count:", selectedFarm.imageUrls?.length || 0);
       console.log("New imageUrls count:", updatedImageUrls.length);
-      console.log("Image URL preview:", imageUrl.substring(0, 100) + "...");
       
-      await updateFarmData(selectedFarm.id, {
-        imageUrls: updatedImageUrls,
-      });
-      console.log("Farm data updated successfully");
+      // Only call Firestore update for real (non-demo) farms
+      if (!selectedFarm.id.startsWith('demo-farm-') && auth?.currentUser) {
+        // Store only URLs in Firestore, not base64 data
+        const urlsForFirestore = updatedImageUrls.filter(url => !url.startsWith('data:') || url.length < 50000);
+        await updateFarmData(selectedFarm.id, {
+          imageUrls: urlsForFirestore,
+        });
+        console.log("Farm data updated in Firestore");
+      }
       
       // Update local state
       const updatedFarm = {
@@ -413,6 +490,7 @@ const Farm = () => {
       setUploadingImage(false);
     }
   };
+
 
   // Function to analyze the farm
   const handleAnalyzeFarm = async () => {
@@ -1241,10 +1319,16 @@ const Farm = () => {
                 </Alert>
               )}
               
-              {/* Developer note */}
-              <div className="text-xs text-blue-600 bg-blue-50 p-2 rounded">
-                Note: Using simulated upload mode. Images will be stored locally.
-              </div>
+              {/* Upload mode info */}
+              {!auth?.currentUser ? (
+                <div className="text-xs text-amber-600 bg-amber-50 p-2 rounded">
+                  Demo mode: Images will be stored locally only. Sign in to upload to cloud storage.
+                </div>
+              ) : (
+                <div className="text-xs text-green-600 bg-green-50 p-2 rounded">
+                  Images will be uploaded to cloud storage and linked to your farm.
+                </div>
+              )}
               
               {!selectedFile ? (
                 <div className="flex flex-col items-center justify-center p-6 border-2 border-dashed border-gray-300 rounded-lg">
